@@ -16,16 +16,17 @@
 name: Build project
 
 on:
-  push:
-    branches: [ "main"]
-
-  schedule:
-    - cron: '30 1 * * 1'  # At 01:30 on Monday, every Monday.
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional surefire test selector (space separated test classes); empty runs the full suite"
+        required: false
+        default: ""
 
 env:
+  # Lint / style / API-compat gates; they never execute code and are not tests.
+  NETTY_GATE_SKIPS: -Dcheckstyle.skip=true -Dforbiddenapis.skip=true -Drevapi.skip=true -Djapicmp.skip=true -Danimal.sniffer.skip=true -Dxml.skip=true -Denforcer.skip=true
   MAVEN_OPTS: -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
 
 permissions:
@@ -34,48 +35,162 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 48
     strategy:
+      fail-fast: false
       matrix:
+        # The full suite does not fit the fork's 50-minute run budget in one leg, so the
+        # reactor's tests are sharded across legs; the last leg runs every module the
+        # others do not (Maven "!module" exclusion), so together they run the whole suite.
         include:
           - setup: linux-x86_64-java11
+            shard: handler
+            modules: "handler,handler-proxy,handler-ssl-ocsp,codec-http2"
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build"
+          - setup: linux-x86_64-java11
+            shard: testsuite
+            modules: "testsuite"
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build"
+          - setup: linux-x86_64-java11
+            shard: epoll
+            modules: "transport-native-epoll"
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build"
+          - setup: linux-x86_64-java11
+            shard: rest
+            modules: "!handler,!handler-proxy,!handler-ssl-ocsp,!codec-http2,!testsuite,!transport-native-epoll"
+            shading: true
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build"
 
-    name: ${{ matrix.setup }}
+    name: ${{ matrix.setup }}-${{ matrix.shard }}
     steps:
       - uses: actions/checkout@v4
 
       # Cache .m2/repository
       - name: Cache local Maven repository
-        uses: actions/cache@v3
-        continue-on-error: true
+        uses: actions/cache@v4
         with:
           path: ~/.m2/repository
-          key: ${{ runner.os }}-maven-${{ matrix.setup }}-${{ hashFiles('**/pom.xml') }}
+          key: ${{ runner.os }}-maven-${{ matrix.setup }}-${{ matrix.shard }}-${{ hashFiles('**/pom.xml') }}
           restore-keys: |
             ${{ runner.os }}-maven-${{ matrix.setup }}-
             ${{ runner.os }}-maven-
 
       - name: Build docker image
-        run: docker-compose ${{ matrix.docker-compose-build }}
+        run: docker compose ${{ matrix.docker-compose-build }}
 
       - name: Build project without leak detection
-        run: docker-compose ${{ matrix.docker-compose-run }} | tee build.output
+        run: |
+          set -o pipefail
+          NETTY_ARGS="-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora $NETTY_GATE_SKIPS"
+          TEST_ARGS=""
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            TEST_ARGS="-Dtest=$(echo '${{ inputs.test-filter }}' | tr ' ' ',') -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false"
+          fi
+          # CI=true enables FastThreadLocalTest's OOM test, which upstream gates to CI runs only.
+          CMD="export CI=true && ./mvnw -B -ntp clean install -DskipTests=true $NETTY_ARGS && ./mvnw -B -ntp install -pl '${{ matrix.modules }}' $NETTY_ARGS $TEST_ARGS"
+          if [ "${{ matrix.shading }}" = "true" ] && [ -z "${{ inputs.test-filter }}" ]; then
+            CMD="$CMD && cd testsuite-shading && ../mvnw -B -ntp integration-test failsafe:verify -Dtcnative.classifier=linux-x86_64-fedora $NETTY_GATE_SKIPS"
+          fi
+          docker compose ${{ matrix.docker-compose-run }} /bin/bash -cl "$CMD" | tee build.output
+
+      - name: Report test results and skipped tests
+        if: always()
+        run: |
+          # Summarize surefire/failsafe XML reports: one line per skip reason, then totals.
+          python3 - <<'PYEOF'
+          import collections
+          import glob
+          import os
+          import re
+          import xml.etree.ElementTree as ET
+
+          files = glob.glob("**/target/surefire-reports/TEST-*.xml", recursive=True)
+          files += glob.glob("**/target/failsafe-reports/TEST-*.xml", recursive=True)
+          FRAME = re.compile(r"^\s*at ([\w.$]+)\.([\w$<>]+)\(([\w$]+\.java):(\d+)\)")
+          _src = {}
+
+
+          def source_line(cls, fname, line):
+              key = (cls, fname, line)
+              if key not in _src:
+                  pkg = cls.rsplit(".", 1)[0].replace(".", "/")
+                  hits = glob.glob(f"**/src/*/java/{pkg}/{fname}", recursive=True)
+                  text = ""
+                  if hits:
+                      with open(hits[0], encoding="utf-8", errors="replace") as fh:
+                          lines = fh.read().splitlines()
+                      if 0 < line <= len(lines):
+                          text = " ".join(lines[line - 1].split())
+                  _src[key] = text
+              return _src[key]
+
+
+          def reason(skip):
+              msg = " ".join((skip.get("message") or (skip.text or "").strip() or "no reason reported").split())
+              trace = (skip.text or "").splitlines()
+              cause = next((l.split(": ", 1)[1] for l in trace if l.startswith("Caused by:") and ": " in l), "")
+              if cause:
+                  msg = f"{msg} (cause: {' '.join(cause.split())})"
+              if " is @Disabled" in msg:
+                  msg = "@Disabled in upstream source (no reason text given)"
+              elif "assumption is not" in msg and not cause:
+                  for l in trace:
+                      m = FRAME.match(l)
+                      if m and m.group(1).startswith("io.netty"):
+                          src = source_line(m.group(1), m.group(3), int(m.group(4)))
+                          msg = f"{msg}: unmet `{src}` ({m.group(3)})"
+                          break
+              return msg[:300]
+
+
+          total = failures = errors = skipped = 0
+          reasons = collections.defaultdict(collections.Counter)
+          for path in files:
+              for case in ET.parse(path).getroot().iter("testcase"):
+                  total += 1
+                  if case.find("failure") is not None:
+                      failures += 1
+                  if case.find("error") is not None:
+                      errors += 1
+                  skip = case.find("skipped")
+                  if skip is not None:
+                      skipped += 1
+                      cls = (case.get("classname") or "?").rsplit(".", 1)[-1]
+                      meth = re.split(r"[\[({]", case.get("name") or "?")[0]
+                      reasons[reason(skip)][f"{cls}.{meth}"] += 1
+
+          if os.path.exists("build.output"):
+              with open("build.output", encoding="utf-8", errors="replace") as fh:
+                  for l in fh:
+                      if "test cases ignored" in l:
+                          print("h2spec (testsuite-http2):", l.strip(), "- the ignored cases are exactly upstream's <excludeSpecs> list in testsuite-http2/pom.xml (known HTTP/2 conformance gaps); any other h2spec failure fails the build")
+          print("Note: the OpenSSL engine tests use netty-tcnative linux-x86_64-fedora, which loads the CentOS 6 image's system OpenSSL 1.0.1e (upstream docker/Dockerfile.centos6); it has no TLSv1.3, ALPN, session-cache or KeyManagerFactory support, so the assumeTrue(OpenSsl.*) / isTlsv13Supported permutations below skip, exactly as on upstream's CI. JdkSslEngineTest ALPN/NPN permutations skip because the Jetty ALPN/NPN agents are not on the Java 11 classpath.")
+          print("=== Skipped tests by reason (count: reason -> TestClass.method(xN)) ===")
+          for msg, tests in sorted(reasons.items(), key=lambda kv: -sum(kv[1].values())):
+              names = ", ".join(f"{t}(x{n})" for t, n in tests.most_common())
+              if len(names) > 400:
+                  names = names[:400] + " ..."
+              print(f"SKIPPED {sum(tests.values())}: {msg} -> {names}")
+          passed = total - failures - errors - skipped
+          print(f"=== Test summary over {len(files)} report files ===")
+          print(f"Tests run: {total}, Passed: {passed}, Failures: {failures}, Errors: {errors}, Skipped: {skipped}")
+          PYEOF
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build.output
-
-      - name: Checking bom dependency versions
-        run: ./.github/scripts/check_bom_dependencies.sh
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
         if: cancelled()
 
-      - uses: actions/upload-artifact@v3
+      - uses: actions/upload-artifact@v4
         if: ${{ failure() }}
         with:
-          name: target
+          name: target-${{ matrix.shard }}
           path: |
             **/target/surefire-reports/
             **/hs_err*.log

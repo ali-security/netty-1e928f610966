@@ -4,6 +4,10 @@ ARG gcc_version=10.2-2020.11
 ENV GCC_VERSION $gcc_version
 ENV SOURCE_DIR /root/source
 
+# CentOS 7 is EOL and mirrorlist.centos.org is gone; resolve packages from the vault.
+RUN sed -i -e 's/^mirrorlist/#mirrorlist/g' -e 's/^#baseurl=http:\/\/mirror.centos.org\/centos\/$releasever\//baseurl=https:\/\/vault.centos.org\/7.9.2009\//g' /etc/yum.repos.d/CentOS-Base.repo && \
+    yum update -y ca-certificates
+
 # Install requirements
 RUN yum install -y wget tar git make redhat-lsb-core autoconf automake libtool glibc-devel libaio-devel openssl-devel apr-devel lksctp-tools unzip zip
 
